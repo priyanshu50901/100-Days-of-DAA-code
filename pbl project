@@ -1,1 +1,579 @@
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <windowsx.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* E-Commerce Order Fulfilment & Delivery Optimizer
+   Native Windows desktop GUI written in C (Win32 + GDI). */
+
+#define APP_TITLE "FulfilX | Order & Delivery Optimizer"
+#define MAX_ORDERS 64
+#define INF 1000000000
+
+typedef struct { int id; char customer[40], item[40], status[20], warehouse[24]; int qty; double amount; } Order;
+typedef struct { char name[24]; int stock; int x, y; } Warehouse;
+typedef struct { int x, y; } Point;
+
+typedef enum { PAGE_DASHBOARD, PAGE_ORDERS, PAGE_WAREHOUSES, PAGE_ROUTES, PAGE_ALGORITHMS } Page;
+static Page page = PAGE_DASHBOARD;
+static Order orders[MAX_ORDERS] = {
+ {1048,"Aarav Sharma","Wireless Headphones","Packed","Delhi Hub",1,2499},
+ {1047,"Ananya Verma","Smart Watch","In Transit","Noida Hub",1,4299},
+ {1046,"Rohan Gupta","Laptop Stand","Delivered","Delhi Hub",2,1598},
+ {1045,"Meera Singh","Mechanical Keyboard","Processing","Gurgaon Hub",1,3199},
+ {1044,"Kabir Jain","USB-C Dock","Packed","Noida Hub",1,2899},
+ {1043,"Ishita Rao","Bluetooth Speaker","Delivered","Gurgaon Hub",1,1999}
+};
+static int orderCount = 6, nextId = 1049, selectedAlgo = 0;
+static Warehouse warehouses[] = {{"Delhi Hub",82,170,190},{"Noida Hub",64,380,105},{"Gurgaon Hub",51,405,300},{"Jaipur Hub",37,90,355}};
+static const char *navLabels[] = {"Overview","Orders","Warehouses","Delivery routes","Algorithms"};
+static const char *navIcons[] = {"O","B","W","R","A"};
+static HWND hwndMain;
+static HFONT fTitle, fBody, fSmall, fBold;
+static double uiZoom = 1.0;
+static int scrollOffset = 0;
+static int contentHeight = 820;
+static const double ZOOM_MIN = 0.75, ZOOM_MAX = 1.60, ZOOM_STEP = 0.10;
+
+/* ---------------- Persistent order storage (CSV) ----------------
+   The CSV file is created beside the executable as orders.csv.
+   Commas and line breaks are replaced before writing so each record
+   remains one simple, readable CSV row. */
+#define DATA_FILE "orders.csv"
+
+static void cleanCsvField(char *s) {
+    while (*s) {
+        if (*s == ',' || *s == '\r' || *s == '\n') *s = ' ';
+        ++s;
+    }
+}
+
+static int saveOrders(void) {
+    FILE *fp = fopen(DATA_FILE, "w");
+    int i;
+    if (!fp) return 0;
+    fprintf(fp, "id,customer,product,status,warehouse,quantity,amount\n");
+    for (i = 0; i < orderCount; ++i) {
+        Order copy = orders[i];
+        cleanCsvField(copy.customer);
+        cleanCsvField(copy.item);
+        cleanCsvField(copy.status);
+        cleanCsvField(copy.warehouse);
+        fprintf(fp, "%d,%s,%s,%s,%s,%d,%.2f\n",
+                copy.id, copy.customer, copy.item, copy.status,
+                copy.warehouse, copy.qty, copy.amount);
+    }
+    fclose(fp);
+    return 1;
+}
+
+static int loadOrders(void) {
+    FILE *fp = fopen(DATA_FILE, "r");
+    char line[256];
+    int loaded = 0, maxId = 0;
+    if (!fp) {
+        /* First run: preserve the six sample records and create the CSV. */
+        saveOrders();
+        return 0;
+    }
+    if (fgets(line, sizeof(line), fp) == NULL) { fclose(fp); return 0; }
+    while (fgets(line, sizeof(line), fp) && loaded < MAX_ORDERS) {
+        Order o;
+        int fields = sscanf(line, "%d,%39[^,],%39[^,],%19[^,],%23[^,],%d,%lf",
+                            &o.id, o.customer, o.item, o.status,
+                            o.warehouse, &o.qty, &o.amount);
+        if (fields == 7 && o.id > 0 && o.qty > 0 && o.amount > 0.0) {
+            orders[loaded++] = o;
+            if (o.id > maxId) maxId = o.id;
+        }
+    }
+    fclose(fp);
+    if (loaded > 0) {
+        orderCount = loaded;
+        nextId = maxId + 1;
+    }
+    return loaded;
+}
+
+static void changeZoom(double delta) {
+    double next = uiZoom + delta;
+    if (next < ZOOM_MIN) next = ZOOM_MIN;
+    if (next > ZOOM_MAX) next = ZOOM_MAX;
+    if (next != uiZoom) {
+        uiZoom = next;
+        SendMessage(hwndMain, WM_SIZE, 0, 0);
+        InvalidateRect(hwndMain, NULL, TRUE);
+    }
+}
+static COLORREF bg=RGB(245,247,251), ink=RGB(29,39,57), muted=RGB(123,135,153), navy=RGB(20,31,52), blue=RGB(67,111,232), teal=RGB(31,171,151), orange=RGB(237,159,72), red=RGB(218,91,99), white=RGB(255,255,255), line=RGB(230,234,241);
+
+static void text(HDC dc,int x,int y,const char*s,COLORREF c,HFONT f){ SetBkMode(dc,TRANSPARENT); SetTextColor(dc,c); HFONT old=(HFONT)SelectObject(dc,f); TextOutA(dc,x,y,s,(int)strlen(s)); SelectObject(dc,old); }
+static void rect(HDC dc,int x,int y,int w,int h,COLORREF c){ HBRUSH b=CreateSolidBrush(c); RECT r={x,y,x+w,y+h}; FillRect(dc,&r,b); DeleteObject(b); }
+static void roundRect(HDC dc,int x,int y,int w,int h,int rad,COLORREF c,COLORREF border){ HBRUSH b=CreateSolidBrush(c); HPEN p=CreatePen(PS_SOLID,1,border); HGDIOBJ ob=SelectObject(dc,b),op=SelectObject(dc,p); RoundRect(dc,x,y,x+w,y+h,rad,rad); SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(b);DeleteObject(p); }
+static void lineDraw(HDC dc,int x1,int y1,int x2,int y2,COLORREF c,int width){ HPEN p=CreatePen(PS_SOLID,width,c); HGDIOBJ old=SelectObject(dc,p); MoveToEx(dc,x1,y1,NULL);LineTo(dc,x2,y2);SelectObject(dc,old);DeleteObject(p); }
+static void dot(HDC dc,int x,int y,int r,COLORREF c){ HBRUSH b=CreateSolidBrush(c);HGDIOBJ o=SelectObject(dc,b);Ellipse(dc,x-r,y-r,x+r,y+r);SelectObject(dc,o);DeleteObject(b); }
+static void card(HDC dc,int x,int y,int w,int h){roundRect(dc,x,y,w,h,12,white,line);}
+static void label(HDC dc,int x,int y,const char*s){text(dc,x,y,s,muted,fSmall);}
+static void heading(HDC dc,int x,int y,const char*s){text(dc,x,y,s,ink,fTitle);}
+static void button(HDC dc,int x,int y,int w,int h,const char*s,COLORREF c){roundRect(dc,x,y,w,h,8,c,c);text(dc,x+14,y+9,s,white,fBold);}
+static void pill(HDC dc,int x,int y,const char*s,COLORREF c){int w=(int)strlen(s)*7+22;roundRect(dc,x,y,w,24,12,RGB(246,248,252),RGB(246,248,252));text(dc,x+10,y+5,s,c,fSmall);}
+
+/* Core DAA algorithms implemented in C */
+typedef struct { int d, v; } Node;
+static void dijkstra(int n,int g[8][8],int src,int dist[8]){int used[8]={0};for(int i=0;i<n;i++)dist[i]=INF;dist[src]=0;for(int k=0;k<n;k++){int u=-1;for(int i=0;i<n;i++)if(!used[i]&&(u<0||dist[i]<dist[u]))u=i;if(u<0||dist[u]>=INF)break;used[u]=1;for(int v=0;v<n;v++)if(g[u][v]&&dist[u]+g[u][v]<dist[v])dist[v]=dist[u]+g[u][v];}}
+static void merge(int *a, int l, int m, int r){int n1=m-l+1,n2=r-m;int *L=(int*)malloc(n1*sizeof(int)),*R=(int*)malloc(n2*sizeof(int));for(int i=0;i<n1;i++)L[i]=a[l+i];for(int j=0;j<n2;j++)R[j]=a[m+1+j];int i=0,j=0,k=l;while(i<n1&&j<n2)a[k++]=(L[i]<=R[j])?L[i++]:R[j++];while(i<n1)a[k++]=L[i++];while(j<n2)a[k++]=R[j++];free(L);free(R);}
+static void mergeSort(int*a,int l,int r){if(l<r){int m=l+(r-l)/2;mergeSort(a,l,m);mergeSort(a,m+1,r);merge(a,l,m,r);}}
+static int knapsack01(int W,int wt[],int val[],int n){int dp[32]={0};for(int i=0;i<n;i++)for(int w=W;w>=wt[i];w--){int z=dp[w-wt[i]]+val[i];if(z>dp[w])dp[w]=z;}return dp[W];}
+static int kmpSearch(const char*t,const char*p){int n=(int)strlen(t),m=(int)strlen(p),pi[128]={0},j=0;if(!m)return 0;for(int i=1;i<m;i++){while(j&&p[i]!=p[j])j=pi[j-1];if(p[i]==p[j])j++;pi[i]=j;}j=0;for(int i=0;i<n;i++){while(j&&t[i]!=p[j])j=pi[j-1];if(t[i]==p[j])j++;if(j==m)return i-m+1;}return -1;}
+static void runAlgorithm(int a){char msg[512];clock_t t=clock();if(a==0){int g[8][8]={{0,12,18,0},{12,0,8,20},{18,8,0,14},{0,20,14,0}},d[8];dijkstra(4,g,0,d);sprintf(msg,"Dijkstra completed.\nShortest distances from Delhi Hub:\nNoida: %d km\nGurgaon: %d km\nJaipur: %d km",d[1],d[2],d[3]);}else if(a==1){int v[]={8,3,9,1,5,2,7},n=7;mergeSort(v,0,n-1);sprintf(msg,"Merge Sort completed.\nSorted order values: 1, 2, 3, 5, 7, 8, 9\nTime complexity: O(n log n)\nSpace complexity: O(n)");}else if(a==2){int wt[]={2,3,4,5},val[]={3,4,5,8};int best=knapsack01(8,wt,val,4);sprintf(msg,"0/1 Knapsack completed.\nVehicle capacity: 8 units\nMaximum fulfilment value: %d\nTime complexity: O(nW)",best);}else{int pos=kmpSearch("ORDER-1048-DELHI","1048");sprintf(msg,"KMP String Matching completed.\nTracking token found at index: %d\nTime complexity: O(n + m)",pos);}double ms=1000.0*(clock()-t)/CLOCKS_PER_SEC;char tail[100];sprintf(tail,"\n\nExecution time: %.3f ms",ms);strcat(msg,tail);MessageBoxA(hwndMain,msg,"Algorithm execution result",MB_OK|MB_ICONINFORMATION);}
+
+static void drawSidebar(HDC dc,int h){rect(dc,0,0,232,h,navy);text(dc,28,25,"Fulfil",RGB(255,255,255),fTitle);text(dc,91,28,"X",RGB(105,146,255),fTitle);text(dc,29,59,"COMMERCE OPERATIONS",RGB(147,161,184),fSmall);lineDraw(dc,24,91,208,91,RGB(54,66,88),1);text(dc,27,119,"WORKSPACE",RGB(123,140,165),fSmall);for(int i=0;i<5;i++){int y=151+i*49;if(page==i)roundRect(dc,15,y-8,202,39,8,RGB(47,65,96),RGB(47,65,96));roundRect(dc,27,y,25,25,6,page==i?blue:RGB(42,55,78),page==i?blue:RGB(42,55,78));text(dc,35,y+5,navIcons[i],white,fBold);text(dc,65,y+5,navLabels[i],page==i?white:RGB(183,193,209),fBody);}lineDraw(dc,24,h-76,208,h-76,RGB(54,66,88),1);dot(dc,42,h-43,15,RGB(76,94,126));text(dc,36,h-50,"P",white,fBold);text(dc,66,h-52,"Project workspace",white,fBold);text(dc,66,h-32,"C17 · Local demo",RGB(147,161,184),fSmall);}
+static void drawHeader(HDC dc,int w,const char*crumb){text(dc,260,24,"OPERATIONS /",muted,fSmall);text(dc,352,24,crumb,blue,fSmall);roundRect(dc,w-220,15,188,34,8,white,line);dot(dc,w-199,32,4,teal);text(dc,w-185,24,"SYSTEM OPERATIONAL",teal,fSmall);}
+static void drawStat(HDC dc,int x,int y,int w,const char*name,const char*value,const char*sub,COLORREF accent){card(dc,x,y,w,112);label(dc,x+18,y+16,name);text(dc,x+18,y+42,value,ink,fTitle);text(dc,x+18,y+79,sub,accent,fSmall);roundRect(dc,x+w-48,y+17,29,29,8,RGB(243,246,252),RGB(243,246,252));dot(dc,x+w-33,y+31,5,accent);}
+static void drawDashboard(HDC dc,int w){heading(dc,260,65,"Good morning, Operations team");text(dc,260,101,"Here is what's happening across your fulfilment network today.",muted,fBody);button(dc,w-178,65,145,36,"+ New order",blue);int gap=16,sw=(w-260-34-3*gap)/4;if(sw<150)sw=150;drawStat(dc,260,132,sw,"TOTAL ORDERS","1,284","+12.8% vs last week",blue);drawStat(dc,260+sw+gap,132,sw,"IN TRANSIT","216","On-time: 96.4%",teal);drawStat(dc,260+2*(sw+gap),132,sw,"ACTIVE HUBS","04","All hubs online",orange);drawStat(dc,260+3*(sw+gap),132,sw,"FULFILMENT RATE","98.2%","+2.4% this month",teal);
+ int left=260, top=267, cw=(w-260-34-18)/2;card(dc,left,top,cw,252);text(dc,left+20,top+17,"Order activity",ink,fBold);label(dc,left+20,top+43,"ORDERS PROCESSED · LAST 7 DAYS");char *days[]={"Mon","Tue","Wed","Thu","Fri","Sat","Sun"};int vals[]={44,61,52,78,66,91,84};int bx=left+44,base=top+207;lineDraw(dc,bx-8,base,bx+cw-58,base,line,1);for(int i=0;i<7;i++){int xx=bx+i*((cw-100)/7);int hh=vals[i]*1.35;roundRect(dc,xx,base-hh,18,hh,5,i==5?blue:RGB(190,207,246),i==5?blue:RGB(190,207,246));text(dc,xx-3,base+10,days[i],muted,fSmall);}card(dc,left+cw+18,top,w-left-cw-52,252);text(dc,left+cw+38,top+17,"Fulfilment overview",ink,fBold);label(dc,left+cw+38,top+43,"CURRENT ORDER STATUS");int px=left+cw+55,py=top+105;int total=0;for(int i=0;i<orderCount;i++)total++;int counts[4]={0};for(int i=0;i<orderCount;i++){if(!strcmp(orders[i].status,"Delivered"))counts[0]++;else if(!strcmp(orders[i].status,"In Transit"))counts[1]++;else if(!strcmp(orders[i].status,"Packed"))counts[2]++;else counts[3]++;}COLORREF cs[]={teal,blue,orange,RGB(151,160,178)};int sum=counts[0]+counts[1]+counts[2]+counts[3];int xx=px;for(int i=0;i<4;i++){int ww=sum?(int)((w-left-cw-110)*counts[i]/sum):0;rect(dc,xx,py,ww,9,cs[i]);xx+=ww+2;}char *names[]={"Delivered","In transit","Packed","Processing"};for(int i=0;i<4;i++){int yy=top+137+i*24;dot(dc,px+4,yy+5,4,cs[i]);text(dc,px+17,yy,names[i],muted,fSmall);char n[20];sprintf(n,"%d",counts[i]);text(dc,left+cw+(w-left-cw-80),yy,n,ink,fBold);}
+ int ty=538;card(dc,260,ty,w-294,218);text(dc,280,ty+17,"Recent orders",ink,fBold);label(dc,280,ty+44,"LATEST CUSTOMER FULFILMENT ACTIVITY");text(dc,280,ty+75,"ORDER",muted,fSmall);text(dc,390,ty+75,"CUSTOMER",muted,fSmall);text(dc,535,ty+75,"ITEM",muted,fSmall);text(dc,710,ty+75,"STATUS",muted,fSmall);text(dc,850,ty+75,"TOTAL",muted,fSmall);for(int i=0;i<4&&i<orderCount;i++){int yy=ty+103+i*27;lineDraw(dc,280,yy+20,w-54,yy+20,line,1);char id[20],amt[30];sprintf(id,"#%d",orders[i].id);sprintf(amt,"₹ %.0f",orders[i].amount);text(dc,280,yy,id,ink,fBold);text(dc,390,yy,orders[i].customer,ink,fSmall);text(dc,535,yy,orders[i].item,muted,fSmall);pill(dc,710,yy-4,orders[i].status,!strcmp(orders[i].status,"Delivered")?teal:(!strcmp(orders[i].status,"In Transit")?blue:orange));text(dc,850,yy,amt,ink,fSmall);}}
+static void drawOrders(HDC dc,int w){heading(dc,260,65,"Orders");text(dc,260,101,"Track, review and create customer orders.",muted,fBody);button(dc,w-178,65,145,36,"+ New order",blue);card(dc,260,132,w-294,570);text(dc,282,153,"All orders",ink,fBold);label(dc,282,180,"LIVE ORDER REGISTER · SAMPLE DATA");int y=221;char *heads[]={"ORDER ID","CUSTOMER","PRODUCT","QTY","WAREHOUSE","STATUS","AMOUNT"};int xs[]={282,370,500,680,730,865,1000};for(int i=0;i<7;i++)text(dc,xs[i],y,heads[i],muted,fSmall);lineDraw(dc,282,y+26,w-54,y+26,line,1);for(int i=0;i<orderCount;i++){int yy=y+47+i*55;char id[20],qty[12],amt[24];sprintf(id,"#%d",orders[i].id);sprintf(qty,"%d",orders[i].qty);sprintf(amt,"₹ %.0f",orders[i].amount);text(dc,xs[0],yy,id,ink,fBold);text(dc,xs[1],yy,orders[i].customer,ink,fSmall);text(dc,xs[2],yy,orders[i].item,muted,fSmall);text(dc,xs[3],yy,qty,ink,fSmall);text(dc,xs[4],yy,orders[i].warehouse,muted,fSmall);pill(dc,xs[5],yy-5,orders[i].status,!strcmp(orders[i].status,"Delivered")?teal:(!strcmp(orders[i].status,"In Transit")?blue:orange));text(dc,xs[6],yy,amt,ink,fSmall);lineDraw(dc,282,yy+27,w-54,yy+27,line,1);}}
+static void drawWarehouses(HDC dc,int w){heading(dc,260,65,"Warehouse network");text(dc,260,101,"Inventory availability and fulfilment-centre capacity.",muted,fBody);button(dc,w-178,65,145,36,"Refresh network",blue);card(dc,260,132,w-294,570);text(dc,282,153,"Active fulfilment centres",ink,fBold);label(dc,282,180,"NETWORK INVENTORY · UNITS AVAILABLE");for(int i=0;i<4;i++){int yy=225+i*105;roundRect(dc,282,yy,52,52,10,RGB(239,243,252),RGB(239,243,252));text(dc,300,yy+16,"H",blue,fTitle);text(dc,352,yy+2,warehouses[i].name,ink,fBold);char st[80];sprintf(st,"%d units available · Regional fulfilment centre",warehouses[i].stock);text(dc,352,yy+27,st,muted,fSmall);roundRect(dc,352,yy+54, w-690,8,4,RGB(237,240,245),RGB(237,240,245));int ww=(w-690)*warehouses[i].stock/100;roundRect(dc,352,yy+54,ww,8,4,warehouses[i].stock>70?teal:blue,warehouses[i].stock>70?teal:blue);char pct[20];sprintf(pct,"%d%%",warehouses[i].stock);text(dc,w-112,yy+24,pct,ink,fBold);lineDraw(dc,282,yy+86,w-54,yy+86,line,1);}}
+static void drawRoutes(HDC dc,int w){heading(dc,260,65,"Delivery route planner");text(dc,260,101,"Shortest-path planning across the regional warehouse graph.",muted,fBody);button(dc,w-178,65,145,36,"Run Dijkstra",blue);card(dc,260,132,w-294,570);text(dc,282,153,"Regional delivery network",ink,fBold);label(dc,282,180,"WEIGHTED GRAPH · EDGE LABELS REPRESENT DISTANCE IN KM");int ox=350,oy=260;Point p[]={{ox,oy},{ox+235,oy-90},{ox+465,oy+25},{ox+180,oy+205}};int edges[][3]={{0,1,12},{1,2,8},{0,2,18},{0,3,22},{1,3,20},{2,3,14}};for(int i=0;i<6;i++){int a=edges[i][0],b=edges[i][1];lineDraw(dc,p[a].x,p[a].y,p[b].x,p[b].y,RGB(194,204,219),3);char km[16];sprintf(km,"%d km",edges[i][2]);text(dc,(p[a].x+p[b].x)/2+4,(p[a].y+p[b].y)/2-15,km,muted,fSmall);}char *hn[]={"Delhi Hub","Noida Hub","Gurgaon Hub","Jaipur Hub"};for(int i=0;i<4;i++){dot(dc,p[i].x,p[i].y,19,blue);dot(dc,p[i].x,p[i].y,7,white);text(dc,p[i].x-32,p[i].y+28,hn[i],ink,fBold);}card(dc,w-360,208,210,180);text(dc,w-340,227,"Optimized result",ink,fBold);label(dc,w-340,257,"FROM DELHI HUB");text(dc,w-340,284,"Noida  ·  12 km",ink,fBody);text(dc,w-340,314,"Gurgaon · 18 km",ink,fBody);text(dc,w-340,344,"Jaipur  ·  22 km",ink,fBody);text(dc,282,610,"Tip: Run Dijkstra to calculate shortest distances from the selected source hub.",muted,fSmall);}
+static void drawAlgorithms(HDC dc,int w){heading(dc,260,65,"Algorithm workbench");text(dc,260,101,"Run core DAA algorithms on fulfilment and delivery data.",muted,fBody);card(dc,260,132,w-294,570);text(dc,282,153,"Available algorithms",ink,fBold);label(dc,282,180,"SELECT AN ALGORITHM TO EXECUTE A DEMONSTRATION");char *names[]={"Dijkstra's shortest path","Merge Sort","0/1 Knapsack","KMP String Matching"};char *desc[]={"Find the minimum-distance warehouse route","Sort order values efficiently","Maximize value within vehicle capacity","Find tracking codes in order strings"};for(int i=0;i<4;i++){int yy=220+i*105;roundRect(dc,282,yy,55,55,10,RGB(239,243,252),RGB(239,243,252));char n[8];sprintf(n,"0%d",i+1);text(dc,299,yy+17,n,blue,fTitle);text(dc,355,yy+2,names[i],ink,fBold);text(dc,355,yy+29,desc[i],muted,fSmall);button(dc,w-185,yy+10,120,34,"Run demo",blue);lineDraw(dc,282,yy+78,w-54,yy+78,line,1);}text(dc,282,660,"Complexity notes: Dijkstra O(V²) in this demo · Merge Sort O(n log n) · Knapsack O(nW) · KMP O(n+m)",muted,fSmall);}
+static void paint(HDC dc,int w,int h){rect(dc,0,0,w,h,bg);drawSidebar(dc,h);drawHeader(dc,w,navLabels[page]);switch(page){case PAGE_DASHBOARD:drawDashboard(dc,w);break;case PAGE_ORDERS:drawOrders(dc,w);break;case PAGE_WAREHOUSES:drawWarehouses(dc,w);break;case PAGE_ROUTES:drawRoutes(dc,w);break;case PAGE_ALGORITHMS:drawAlgorithms(dc,w);break;}}
+static int hit(int x,int y,int l,int t,int r,int b){return x>=l&&x<=r&&y>=t&&y<=b;}
+
+/* Add Order form: native Win32 controls, no external GUI dependency. */
+enum { ID_CUSTOMER=2101, ID_PRODUCT, ID_QTY, ID_AMOUNT, ID_WAREHOUSE,
+       ID_SAVE_ORDER, ID_CANCEL_ORDER };
+static HWND orderForm = NULL;
+static HWND hCustomer = NULL, hProduct = NULL, hQty = NULL,
+            hAmount = NULL, hWarehouse = NULL;
+
+static void formLabel(HWND parent, const char *caption, int x, int y) {
+    HWND h = CreateWindowExA(0, "STATIC", caption, WS_CHILD|WS_VISIBLE,
+                             x, y, 130, 22, parent, NULL,
+                             GetModuleHandleA(NULL), NULL);
+    if (fBody) SendMessageA(h, WM_SETFONT, (WPARAM)fBody, TRUE);
+}
+static HWND formEdit(HWND parent, int id, const char *initial, int x, int y, int w) {
+    HWND h = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", initial,
+                             WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
+                             x, y, w, 27, parent, (HMENU)(INT_PTR)id,
+                             GetModuleHandleA(NULL), NULL);
+    if (fBody) SendMessageA(h, WM_SETFONT, (WPARAM)fBody, TRUE);
+    return h;
+}
+static void closeOrderForm(void) {
+    if (orderForm && IsWindow(orderForm)) DestroyWindow(orderForm);
+    orderForm = NULL;
+    if (hwndMain && IsWindow(hwndMain)) {
+        EnableWindow(hwndMain, TRUE);
+        SetForegroundWindow(hwndMain);
+        InvalidateRect(hwndMain, NULL, TRUE);
+    }
+}
+static LRESULT CALLBACK OrderFormProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE inst = GetModuleHandleA(NULL);
+        HWND h;
+        h = CreateWindowExA(0,"STATIC","Create a new customer order",
+            WS_CHILD|WS_VISIBLE,24,18,390,30,hwnd,NULL,inst,NULL);
+        if (fTitle) SendMessageA(h,WM_SETFONT,(WPARAM)fTitle,TRUE);
+
+        formLabel(hwnd,"Customer name",24,62);
+        hCustomer=formEdit(hwnd,ID_CUSTOMER,"",160,58,250);
+        formLabel(hwnd,"Product name",24,103);
+        hProduct=formEdit(hwnd,ID_PRODUCT,"",160,99,250);
+        formLabel(hwnd,"Quantity",24,144);
+        hQty=formEdit(hwnd,ID_QTY,"1",160,140,250);
+        formLabel(hwnd,"Amount (INR)",24,185);
+        hAmount=formEdit(hwnd,ID_AMOUNT,"1999",160,181,250);
+        formLabel(hwnd,"Warehouse",24,226);
+        hWarehouse=CreateWindowExA(0,"COMBOBOX","",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,
+            160,222,250,120,hwnd,(HMENU)(INT_PTR)ID_WAREHOUSE,inst,NULL);
+        if (fBody) SendMessageA(hWarehouse,WM_SETFONT,(WPARAM)fBody,TRUE);
+        for (int i=0;i<4;i++) SendMessageA(hWarehouse,CB_ADDSTRING,0,(LPARAM)warehouses[i].name);
+        SendMessageA(hWarehouse,CB_SETCURSEL,0,0);
+
+        HWND save=CreateWindowExA(0,"BUTTON","Save order",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON,
+            160,285,120,36,hwnd,(HMENU)(INT_PTR)ID_SAVE_ORDER,inst,NULL);
+        HWND cancel=CreateWindowExA(0,"BUTTON","Cancel",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP,
+            290,285,120,36,hwnd,(HMENU)(INT_PTR)ID_CANCEL_ORDER,inst,NULL);
+        if (fBold) { SendMessageA(save,WM_SETFONT,(WPARAM)fBold,TRUE);
+                     SendMessageA(cancel,WM_SETFONT,(WPARAM)fBold,TRUE); }
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp)==ID_CANCEL_ORDER) { closeOrderForm(); return 0; }
+        if (LOWORD(wp)==ID_SAVE_ORDER) {
+            char customer[64], product[64], qtyText[32], amountText[32], warehouse[24];
+            GetWindowTextA(hCustomer,customer,sizeof(customer));
+            GetWindowTextA(hProduct,product,sizeof(product));
+            GetWindowTextA(hQty,qtyText,sizeof(qtyText));
+            GetWindowTextA(hAmount,amountText,sizeof(amountText));
+            int sel=(int)SendMessageA(hWarehouse,CB_GETCURSEL,0,0);
+            if (sel<0) sel=0;
+            SendMessageA(hWarehouse,CB_GETLBTEXT,(WPARAM)sel,(LPARAM)warehouse);
+
+            int qty=atoi(qtyText);
+            char *end=NULL;
+            double amount=strtod(amountText,&end);
+            if (!customer[0] || !product[0] || qty<1 || qty>999 ||
+                !amountText[0] || !end || *end!='\0' || amount<=0.0 ||
+                amount>100000000.0) {
+                MessageBoxA(hwnd,"Enter customer, product, a quantity from 1 to 999, and a valid positive amount.",
+                            "Check order details",MB_OK|MB_ICONWARNING);
+                return 0;
+            }
+            if (orderCount>=MAX_ORDERS) {
+                MessageBoxA(hwnd,"Order capacity reached.","Notice",MB_OK|MB_ICONWARNING);
+                return 0;
+            }
+            Order *o=&orders[orderCount++];
+            o->id=nextId++;
+            lstrcpynA(o->customer,customer,sizeof(o->customer));
+            lstrcpynA(o->item,product,sizeof(o->item));
+            lstrcpynA(o->warehouse,warehouse,sizeof(o->warehouse));
+            lstrcpynA(o->status,"Processing",sizeof(o->status));
+            o->qty=qty;
+            o->amount=amount;
+            if (!saveOrders()) {
+                MessageBoxA(hwnd, "Order was added in memory, but orders.csv could not be saved. Check folder permissions.",
+                            "Storage warning", MB_OK | MB_ICONWARNING);
+            }
+            closeOrderForm();
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        closeOrderForm();
+        return 0;
+    }
+    return DefWindowProcA(hwnd,msg,wp,lp);
+}
+
+static void addOrder(void) {
+    if (orderCount>=MAX_ORDERS) {
+        MessageBoxA(hwndMain,"Order capacity reached.","Notice",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    if (orderForm && IsWindow(orderForm)) {
+        SetForegroundWindow(orderForm);
+        return;
+    }
+    WNDCLASSA wc;
+    ZeroMemory(&wc,sizeof(wc));
+    wc.lpfnWndProc=OrderFormProc;
+    wc.hInstance=GetModuleHandleA(NULL);
+    wc.hCursor=LoadCursor(NULL,IDC_ARROW);
+    wc.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);
+    wc.lpszClassName="FulfilXOrderForm";
+    RegisterClassA(&wc);
+
+    orderForm=CreateWindowExA(WS_EX_DLGMODALFRAME|WS_EX_TOPMOST,
+        wc.lpszClassName,"FulfilX | New Order",
+        WS_CAPTION|WS_SYSMENU|WS_POPUP,
+        CW_USEDEFAULT,CW_USEDEFAULT,470,390,
+        hwndMain,NULL,wc.hInstance,NULL);
+    if (!orderForm) {
+        MessageBoxA(hwndMain,"Could not open the new-order form.",
+                    "FulfilX",MB_OK|MB_ICONERROR);
+        return;
+    }
+    RECT owner, form;
+    GetWindowRect(hwndMain,&owner);
+    GetWindowRect(orderForm,&form);
+    int x=owner.left+(owner.right-owner.left-(form.right-form.left))/2;
+    int y=owner.top+(owner.bottom-owner.top-(form.bottom-form.top))/2;
+    SetWindowPos(orderForm,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_SHOWWINDOW);
+    EnableWindow(hwndMain,FALSE);
+    SetFocus(hCustomer);
+
+    MSG msg;
+    while (orderForm && IsWindow(orderForm) && GetMessageA(&msg,NULL,0,0)>0) {
+        if (!IsDialogMessageA(orderForm,&msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        hwndMain = hwnd;
+        fTitle = CreateFontA(23,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,"Segoe UI");
+        fBody  = CreateFontA(14,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,"Segoe UI");
+        fSmall = CreateFontA(11,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,"Segoe UI");
+        fBold  = CreateFontA(13,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_SWISS,"Segoe UI");
+        loadOrders();
+        return 0;
+
+    case WM_SIZE: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int viewport = (int)(rc.bottom / uiZoom) - 50;
+        int maxScroll = contentHeight - viewport;
+        if (maxScroll < 0) maxScroll = 0;
+        SCROLLINFO si;
+        ZeroMemory(&si, sizeof(si));
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        si.nMin = 0;
+        si.nMax = contentHeight;
+        si.nPage = (UINT)(viewport > 0 ? viewport : 1);
+        if (scrollOffset > maxScroll) scrollOffset = maxScroll;
+        si.nPos = scrollOffset;
+        SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+        if (GetKeyState(VK_CONTROL) & 0x8000) {
+            if (wp == VK_OEM_PLUS || wp == VK_ADD || wp == '=') {
+                changeZoom(ZOOM_STEP);
+                return 0;
+            }
+            if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) {
+                changeZoom(-ZOOM_STEP);
+                return 0;
+            }
+            if (wp == '0') {
+                uiZoom = 1.0;
+                SendMessage(hwnd, WM_SIZE, 0, 0);
+                InvalidateRect(hwnd, NULL, TRUE);
+                return 0;
+            }
+        }
+        break;
+
+    case WM_MOUSEWHEEL:
+        if (GetKeyState(VK_CONTROL) & 0x8000) {
+            changeZoom(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? ZOOM_STEP : -ZOOM_STEP);
+        } else {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            scrollOffset -= (delta / WHEEL_DELTA) * 60;
+            if (scrollOffset < 0) scrollOffset = 0;
+            RECT rc; GetClientRect(hwnd, &rc);
+            int viewport = (int)(rc.bottom / uiZoom) - 50;
+            int maxScroll = contentHeight - viewport;
+            if (maxScroll < 0) maxScroll = 0;
+            if (scrollOffset > maxScroll) scrollOffset = maxScroll;
+            SCROLLINFO si = { sizeof(si), SIF_POS };
+            si.nPos = scrollOffset;
+            SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+
+    case WM_VSCROLL: {
+        SCROLLINFO si = { sizeof(si), SIF_ALL };
+        GetScrollInfo(hwnd, SB_VERT, &si);
+        int pos = si.nPos;
+        switch (LOWORD(wp)) {
+        case SB_LINEUP: pos -= 40; break;
+        case SB_LINEDOWN: pos += 40; break;
+        case SB_PAGEUP: pos -= (int)si.nPage; break;
+        case SB_PAGEDOWN: pos += (int)si.nPage; break;
+        case SB_THUMBTRACK: pos = si.nTrackPos; break;
+        case SB_THUMBPOSITION: pos = si.nTrackPos; break;
+        case SB_TOP: pos = 0; break;
+        case SB_BOTTOM: pos = contentHeight; break;
+        default: return 0;
+        }
+        int maxScroll = contentHeight - (int)si.nPage;
+        if (maxScroll < 0) maxScroll = 0;
+        if (pos < 0) pos = 0;
+        if (pos > maxScroll) pos = maxScroll;
+        scrollOffset = pos;
+        si.fMask = SIF_POS;
+        si.nPos = pos;
+        SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        int x = (int)(GET_X_LPARAM(lp) / uiZoom);
+        int screenY = (int)(GET_Y_LPARAM(lp) / uiZoom);
+        int y = screenY;
+        int w, h;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        w = (int)(rc.right / uiZoom);
+        h = (int)(rc.bottom / uiZoom);
+
+        /* Sidebar navigation */
+        for (int i = 0; i < 5; ++i) {
+            int navY = 151 + i * 49;
+            if (hit(x, y, 15, navY - 8, 217, navY + 31)) {
+                page = (Page)i;
+                InvalidateRect(hwnd, NULL, TRUE);
+                return 0;
+            }
+        }
+
+        /* Main page content scrolls independently; sidebar remains fixed. */
+        y = screenY + scrollOffset;
+
+        /* Main page actions */
+        if ((page == PAGE_DASHBOARD || page == PAGE_ORDERS) &&
+            hit(x, y, w - 178, 65, w - 33, 101)) {
+            addOrder();
+            return 0;
+        }
+
+        if (page == PAGE_WAREHOUSES &&
+            hit(x, y, w - 178, 65, w - 33, 101)) {
+            InvalidateRect(hwnd, NULL, TRUE);
+            return 0;
+        }
+
+        if (page == PAGE_ROUTES &&
+            hit(x, y, w - 178, 65, w - 33, 101)) {
+            int g[8][8] = {
+                {0,12,18,22}, {12,0,8,20},
+                {18,8,0,14}, {22,20,14,0}
+            };
+            int d[8];
+            char msg[256];
+            dijkstra(4, g, 0, d);
+            sprintf(msg,
+                "Dijkstra completed.\nShortest distances from Delhi Hub:"
+                "\nNoida: %d km\nGurgaon: %d km\nJaipur: %d km",
+                d[1], d[2], d[3]);
+            MessageBoxA(hwnd, msg, "Optimized delivery routes",
+                        MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+
+        if (page == PAGE_ALGORITHMS) {
+            for (int i = 0; i < 4; ++i) {
+                int yy = 220 + i * 105;
+                if (hit(x, y, w - 185, yy + 10, w - 65, yy + 44)) {
+                    runAlgorithm(i);
+                    return 0;
+                }
+            }
+        }
+        (void)h;
+        return 0;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+
+        /* Scale vector/GDI drawing directly; do not stretch a bitmap. */
+        int oldMode = SetGraphicsMode(dc, GM_ADVANCED);
+        XFORM xf;
+        xf.eM11 = (FLOAT)uiZoom;
+        xf.eM12 = 0.0f;
+        xf.eM21 = 0.0f;
+        xf.eM22 = (FLOAT)uiZoom;
+        xf.eDx = 0.0f;
+        xf.eDy = 0.0f;
+        SetWorldTransform(dc, &xf);
+
+        int logicalW = (int)(rc.right / uiZoom);
+        int logicalH = (int)(rc.bottom / uiZoom);
+        rect(dc, 0, 0, logicalW, logicalH, bg);
+        drawSidebar(dc, logicalH);
+        drawHeader(dc, logicalW, navLabels[page]);
+
+        XFORM scrollXf;
+        scrollXf.eM11 = (FLOAT)uiZoom; scrollXf.eM12 = 0.0f;
+        scrollXf.eM21 = 0.0f; scrollXf.eM22 = (FLOAT)uiZoom;
+        scrollXf.eDx = 0.0f; scrollXf.eDy = (FLOAT)(-scrollOffset * uiZoom);
+        SetWorldTransform(dc, &scrollXf);
+
+        switch (page) {
+        case PAGE_DASHBOARD: drawDashboard(dc, logicalW); break;
+        case PAGE_ORDERS: drawOrders(dc, logicalW); break;
+        case PAGE_WAREHOUSES: drawWarehouses(dc, logicalW); break;
+        case PAGE_ROUTES: drawRoutes(dc, logicalW); break;
+        case PAGE_ALGORITHMS: drawAlgorithms(dc, logicalW); break;
+        }
+
+        ModifyWorldTransform(dc, NULL, MWT_IDENTITY);
+        if (oldMode) SetGraphicsMode(dc, oldMode);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_DESTROY:
+        saveOrders();
+        if (fTitle) DeleteObject(fTitle);
+        if (fBody) DeleteObject(fBody);
+        if (fSmall) DeleteObject(fSmall);
+        if (fBold) DeleteObject(fBold);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous,
+                   LPSTR commandLine, int showCommand) {
+    (void)previous;
+    (void)commandLine;
+
+    /* Ask Windows for per-monitor DPI awareness when supported. */
+    {
+        HMODULE user32 = GetModuleHandleA("user32.dll");
+        typedef BOOL (WINAPI *SetDpiContextFn)(HANDLE);
+        SetDpiContextFn setDpiContext =
+            (SetDpiContextFn)GetProcAddress(user32,
+                                            "SetProcessDpiAwarenessContext");
+        if (setDpiContext)
+            setDpiContext((HANDLE)(LONG_PTR)-4); /* PER_MONITOR_AWARE_V2 */
+    }
+
+    WNDCLASSA wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = "FulfilXWindowClass";
+
+    if (!RegisterClassA(&wc)) {
+        MessageBoxA(NULL, "Window registration failed.", APP_TITLE,
+                    MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    HWND hwnd = CreateWindowExA(
+        0, wc.lpszClassName,
+        "FulfilX | Ctrl + Plus/Minus to zoom, Ctrl + 0 to reset",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1440, 900,
+        NULL, NULL, instance, NULL);
+
+    if (!hwnd) {
+        MessageBoxA(NULL, "Could not create the FulfilX window.", APP_TITLE,
+                    MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    hwndMain = hwnd;
+    ShowWindow(hwnd, SW_MAXIMIZE);
+    UpdateWindow(hwnd);
+
+    MSG msg;
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    return (int)msg.wParam;
+}
